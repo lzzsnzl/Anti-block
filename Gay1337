@@ -1,0 +1,183 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__ANTI_BLOCK_UNLOAD) == "function" then pcall(env.__ANTI_BLOCK_UNLOAD) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local StarterGui = game:GetService("StarterGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local CONFIG = {
+	Enabled = true,
+	MaxRange = 18,
+	FacingDot = 0.65,
+	Notify = true,
+}
+
+local Assets = ReplicatedStorage:WaitForChild("Assets", 10)
+local NetworkMod = ReplicatedStorage:WaitForChild("Modules", 10):WaitForChild("Network", 10):WaitForChild("Network", 10)
+local Network = require(NetworkMod)
+local PlayersFolder = Workspace:WaitForChild("Players", 10)
+local KillersFolder = PlayersFolder:WaitForChild("Killers", 10)
+local SurvivorsFolder = PlayersFolder:WaitForChild("Survivors", 10)
+
+local hookFn = (typeof(hookfunction) == "function" and hookfunction) or (typeof(replaceclosure) == "function" and replaceclosure)
+local restoreFn = typeof(restorefunction) == "function" and restorefunction
+local newCC = typeof(newcclosure) == "function" and newcclosure or function(f) return f end
+
+local M1_NAMES = { c00lkidd = "Tag", Noli = "Stab", Sixer = "Carving Slash" }
+local blockIds, connections, watched = {}, {}, setmetatable({}, { __mode = "k" })
+local unloaded = false
+
+local function addIds(v)
+	local t = type(v)
+	if t == "string" or t == "number" then
+		local id = tostring(v):match("%d+")
+		if id then blockIds[id] = true end
+	elseif t == "table" then
+		for _, x in pairs(v) do addIds(x) end
+	end
+end
+
+local function loadBlockIds()
+	local surv = Assets and Assets:FindFirstChild("Survivors")
+	local base = surv and surv:FindFirstChild("Guest1337")
+	if base and base:FindFirstChild("Config") then
+		local ok, cfg = pcall(require, base.Config)
+		if ok and type(cfg) == "table" and cfg.Animations then addIds(cfg.Animations.Block) end
+	end
+	local skins = Assets and Assets:FindFirstChild("Skins")
+	skins = skins and skins:FindFirstChild("Survivors") and skins.Survivors:FindFirstChild("Guest1337")
+	if skins then
+		for _, s in ipairs(skins:GetChildren()) do
+			local cfgMod = s:FindFirstChild("Config")
+			if cfgMod then
+				local ok, cfg = pcall(require, cfgMod)
+				if ok and type(cfg) == "table" and cfg.Animations then addIds(cfg.Animations.Block) end
+			end
+		end
+	end
+end
+loadBlockIds()
+
+local function isGuest(m)
+	if not (m and m:IsA("Model")) then return false end
+	if m.Name == "Guest1337" then return true end
+	local a = m:GetAttribute("CharacterName") or m:GetAttribute("ActorDisplayName")
+	return type(a) == "string" and a:lower():find("guest", 1, true) ~= nil
+end
+
+local function isBlocking(m)
+	if not (m and m.Parent) then return false end
+	if m:GetAttribute("isblocking") == true or m:GetAttribute("Blocking") == true then return true end
+	local res = m:FindFirstChild("ResistanceMultipliers")
+	local status = res and res:FindFirstChild("ResistanceStatus")
+	if status and status:IsA("ValueBase") and tonumber(status.Value) == 100 then return true end
+	local hum = m:FindFirstChildOfClass("Humanoid")
+	local anim = hum and hum:FindFirstChildOfClass("Animator")
+	if anim then
+		for _, tr in ipairs(anim:GetPlayingAnimationTracks()) do
+			local id = tr.Animation and tostring(tr.Animation.AnimationId):match("%d+")
+			if id and blockIds[id] and tr.IsPlaying then return true end
+		end
+	end
+	return false
+end
+
+local function watchGuest(m)
+	if unloaded or watched[m] or not isGuest(m) then return end
+	watched[m] = true
+	task.spawn(function()
+		local hum = m:WaitForChild("Humanoid", 5)
+		local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 5))
+		if unloaded or not anim then return end
+		table.insert(connections, anim.AnimationPlayed:Connect(function(tr)
+			if unloaded then return end
+			local id = tr.Animation and tostring(tr.Animation.AnimationId):match("%d+")
+			if not (id and blockIds[id]) then return end
+			m:SetAttribute("isblocking", true)
+			local done = false
+			local function clear()
+				if done then return end
+				done = true
+				if m.Parent then m:SetAttribute("isblocking", false) end
+			end
+			table.insert(connections, tr.Stopped:Once(clear))
+			table.insert(connections, tr.Destroying:Once(clear))
+			task.delay((tr.Length and tr.Length > 0) and tr.Length or 1.2, clear)
+		end))
+	end)
+end
+
+for _, m in ipairs(SurvivorsFolder:GetChildren()) do watchGuest(m) end
+table.insert(connections, SurvivorsFolder.ChildAdded:Connect(watchGuest))
+
+local function shouldBlockM1(abilityName)
+	if not CONFIG.Enabled then return false end
+	local char = LocalPlayer.Character
+	local myRoot = char and char.Parent == KillersFolder and char:FindFirstChild("HumanoidRootPart")
+	if not myRoot then return false end
+	if abilityName ~= (M1_NAMES[char.Name] or "Slash") then return false end
+
+	for _, s in ipairs(SurvivorsFolder:GetChildren()) do
+		if s:IsA("Model") and isBlocking(s) then
+			local sRoot = s:FindFirstChild("HumanoidRootPart")
+			if sRoot then
+				local delta = sRoot.Position - myRoot.Position
+				local dist = delta.Magnitude
+				if dist <= CONFIG.MaxRange and (dist < 0.05 or myRoot.CFrame.LookVector:Dot(delta.Unit) > CONFIG.FacingDot) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local origFire = Network.FireServerConnection
+local hooked = false
+
+local function onFire(self, ...)
+	if not unloaded then
+		local a1, _, a3 = ...
+		if a1 == "UseActorAbility" and shouldBlockM1(a3) then
+			if CONFIG.Notify then
+				pcall(function()
+					StarterGui:SetCore("SendNotification", { Title = "Anti Block", Text = "M1 blocked", Duration = 1.2 })
+				end)
+			end
+			return
+		end
+	end
+	return origFire(self, ...)
+end
+
+if hookFn then
+	local ok, old = pcall(hookFn, Network.FireServerConnection, newCC(onFire))
+	if ok and type(old) == "function" then
+		origFire, hooked = old, true
+	else
+		Network.FireServerConnection = onFire
+	end
+else
+	Network.FireServerConnection = onFire
+end
+
+local function unload()
+	if unloaded then return end
+	unloaded = true
+	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	table.clear(connections)
+	for _, s in ipairs(SurvivorsFolder:GetChildren()) do pcall(function() s:SetAttribute("isblocking", false) end) end
+	if hooked and restoreFn then
+		pcall(restoreFn, Network.FireServerConnection)
+	elseif Network.FireServerConnection == onFire then
+		Network.FireServerConnection = origFire
+	end
+	env.__ANTI_BLOCK_UNLOAD, env.AntiBlock = nil, nil
+end
+
+env.__ANTI_BLOCK_UNLOAD = unload
+env.AntiBlock = { Config = CONFIG, Unload = unload }
